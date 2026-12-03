@@ -1,6 +1,6 @@
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import Response
-from PIL import Image
+from PIL import Image, ImageDraw
 from urllib.parse import unquote
 import io
 import os
@@ -44,6 +44,16 @@ def resize_png(png_bytes: bytes, w: int, h: int) -> bytes:
         return out.getvalue()
 
 
+def invalid_check_digit_png(w: int, h: int) -> bytes:
+    canvas = Image.new("RGB", (w, h), "white")
+    draw = ImageDraw.Draw(canvas)
+    label = "Invalid check digit" if w >= 130 else "Invalid\ncheck\ndigit"
+    draw.multiline_text((w / 2, h / 2), label, fill="black", anchor="mm", align="center")
+    out = io.BytesIO()
+    canvas.save(out, format="PNG")
+    return out.getvalue()
+
+
 def fit_linear_png(png_bytes: bytes, w: int, h: int) -> bytes:
     with Image.open(io.BytesIO(png_bytes)) as img:
         scale = max(1, min(w // img.width, h // img.height))
@@ -65,10 +75,10 @@ def has_gs1_check_digit(data: str) -> bool:
     return (total + int(data[-1])) % 10 == 0
 
 
-def is_upce(data: str) -> bool:
+def expand_upce(data: str) -> str | None:
     number_system, a, b, c, d, e, selector, check_digit = data
     if number_system not in "01":
-        return False
+        return None
 
     # Expand the UPC-E body to UPC-A before calculating the check digit.
     if selector in "012":
@@ -80,9 +90,9 @@ def is_upce(data: str) -> bool:
     elif selector in "56789" and e != "0":
         body = f"{a}{b}{c}{d}{e}0000{selector}"
     else:
-        return False
+        return None
 
-    return has_gs1_check_digit(f"{number_system}{body}{check_digit}")
+    return f"{number_system}{body}{check_digit}"
 
 
 def detect_barcode_type(data: str) -> str:
@@ -91,8 +101,10 @@ def detect_barcode_type(data: str) -> str:
         return "gs1-dm"
 
     if re.fullmatch(r"[0-9]+", data):
-        if len(data) == 8 and not has_gs1_check_digit(data) and is_upce(data):
-            return "upce"
+        if len(data) == 8 and not has_gs1_check_digit(data):
+            expanded = expand_upce(data)
+            if expanded is not None and has_gs1_check_digit(expanded):
+                return "upce"
         return LINEAR_TYPES_BY_LENGTH.get(len(data), "qr")
 
     return "qr"
@@ -227,6 +239,9 @@ def barcode_png(
     data: str = Query(..., description="Barcode data"),
     w: int = Query(150, ge=50, le=1000),
     h: int = Query(150, ge=50, le=1000),
+    qr_on_invalid_checksum: bool | None = Query(
+        None, description="On invalid check digit: true returns QR, false returns an error image"
+    ),
 ):
     barcode_type = type.lower()
     barcode_type = TYPE_ALIASES.get(barcode_type, barcode_type)
@@ -240,20 +255,35 @@ def barcode_png(
     if barcode_type == "auto":
         barcode_type = detect_barcode_type(data)
 
+    invalid_check_digit = False
     if barcode_type in LINEAR_FORMATS:
         zint_type, digits, label = LINEAR_FORMATS[barcode_type]
         if not re.fullmatch(rf"[0-9]{{{digits}}}", data):
             raise HTTPException(400, f"{label} must be exactly {digits} digits")
-        if barcode_type == "upce":
-            if not is_upce(data):
-                raise HTTPException(400, "Invalid UPC-E data or check digit")
-        elif not has_gs1_check_digit(data):
-            raise HTTPException(400, f"Invalid {label} check digit")
+        check_data = expand_upce(data) if barcode_type == "upce" else data
+        error_message = (
+            "Invalid UPC-E data or check digit"
+            if barcode_type == "upce"
+            else f"Invalid {label} check digit"
+        )
+        if check_data is None:
+            raise HTTPException(400, error_message)
+        invalid_check_digit = not has_gs1_check_digit(check_data)
+        if invalid_check_digit:
+            if qr_on_invalid_checksum is None:
+                raise HTTPException(400, error_message)
+            if qr_on_invalid_checksum:
+                barcode_type = "qr"
 
+    if invalid_check_digit and qr_on_invalid_checksum is False:
+        png = invalid_check_digit_png(w, h)
+    elif barcode_type in LINEAR_FORMATS:
         extra_args = ["--scale=1", "--quietzones"]
         if barcode_type == "ean13":
             extra_args.append("--height=70")
-        png = fit_linear_png(make_png(zint_type, data, extra_args), w, h)
+        # Older Zint versions only accept the ITF-14 body and append its check digit.
+        zint_data = data[:-1] if barcode_type == "itf14" else data
+        png = fit_linear_png(make_png(zint_type, zint_data, extra_args), w, h)
 
     elif barcode_type == "qr":
         png = make_png(
