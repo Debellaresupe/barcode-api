@@ -253,7 +253,9 @@ def barcode_png(
         extra_args = ["--scale=1", "--quietzones"]
         if barcode_type == "ean13":
             extra_args.append("--height=70")
-        png = fit_linear_png(make_png(zint_type, data, extra_args), w, h)
+        # Older Zint versions only accept the ITF-14 body and append its check digit.
+        zint_data = data[:-1] if barcode_type == "itf14" else data
+        png = fit_linear_png(make_png(zint_type, zint_data, extra_args), w, h)
 
     elif barcode_type == "qr":
         png = make_png(
