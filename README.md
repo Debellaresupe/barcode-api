@@ -6,6 +6,9 @@ Self-hosted HTTP API для генерации штрихкодов и GS1 DataM
 
 * EAN-13
 * EAN-8
+* UPC-A
+* UPC-E
+* ITF-14
 * QR Code
 * GS1 DataMatrix (Честный Знак, GS1)
 
@@ -43,8 +46,8 @@ GET /barcode.png
 | --------- | -------- | --------------------------------- |
 | type      | yes      | Barcode type                      |
 | data      | yes      | Data to encode                    |
-| w         | no       | Output image width (default 150)  |
-| h         | no       | Output image height (default 150) |
+| w         | no       | Requested width (default 150)  |
+| h         | no       | Requested height (default 150) |
 
 ### Response
 
@@ -72,7 +75,7 @@ curl -o ean13.png \
 
 Requirements:
 
-* exactly 13 digits
+* exactly 13 digits, including a valid check digit
 
 ---
 
@@ -93,7 +96,31 @@ curl -o ean8.png \
 
 Requirements:
 
-* exactly 8 digits
+* exactly 8 digits, including a valid check digit
+
+---
+
+# UPC-A, UPC-E и ITF-14
+
+Передавайте полный код с контрольной цифрой и сохраняйте ведущие нули.
+
+| `type` | Длина | Пример `data` |
+| --- | ---: | --- |
+| `upca` (`upc-a`) | 12 | `036000291452` |
+| `upce` (`upc-e`) | 8 | `04252614` |
+| `itf14` (`itf-14`) | 14 | `10012345678902` |
+
+# Автоопределение
+
+```http
+GET /barcode.png?type=auto&data=036000291452
+```
+
+* 12, 13 и 14 цифр определяются как UPC-A, EAN-13 и ITF-14 соответственно. EAN-13 с ведущим нулём сохраняет все 13 цифр.
+* Для 8 цифр сначала проверяется контрольная цифра EAN-8, затем структура и контрольная цифра UPC-E. Если подходят оба формата, выбирается EAN-8. Для выбора UPC-E в таком случае передайте `type=upce`.
+* Для числовых значений этих длин с неверной контрольной цифрой API возвращает HTTP 400.
+* Марки с префиксом `\F` или структурой `01 + GTIN14 + продолжение` обрабатываются так же, как при `type=gs1-dm`.
+* Для остальных данных выбирается QR. Для числовой марки без отличительного префикса укажите `type=gs1-dm` явно.
 
 ---
 
@@ -195,6 +222,8 @@ Default:
 150x150
 ```
 
+Для линейных кодов модуль занимает минимум 2 пикселя. PNG увеличивается целыми кратными с сохранением пропорций символа и белых полей. Если запрошенный размер меньше исходного символа, соответствующая сторона PNG будет больше запрошенной.
+
 Custom size:
 
 ```http
@@ -208,14 +237,16 @@ GET /barcode.png?type=gs1-dm&data=...&w=300&h=300
 ## EAN-13
 
 ```excel
-=IMAGE("https://barcode.example.com/barcode.png?type=ean13&data=" & ENCODEURL(A2) & "&w=150&h=60";4;60;150)
+=IMAGE("https://barcode.example.com/barcode.png?type=ean13&data=" & ENCODEURL(A2) & "&w=452&h=360";4;360;452)
 ```
 
 ## EAN-8
 
 ```excel
-=IMAGE("https://barcode.example.com/barcode.png?type=ean8&data=" & ENCODEURL(A2) & "&w=150&h=60";4;60;150)
+=IMAGE("https://barcode.example.com/barcode.png?type=ean8&data=" & ENCODEURL(A2) & "&w=330&h=260";4;260;330)
 ```
+
+Увеличьте высоту строки и ширину столбца под выбранный размер изображения. Масштаб Google Sheets и браузера влияет на вывод кода на экран.
 
 ## GS1 DataMatrix
 
