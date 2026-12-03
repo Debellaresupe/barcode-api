@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+image=ghcr.io/debellaresupe/barcode-api:latest
+service=barcode-api
+candidate=barcode-api-autodeploy-candidate
+backup=barcode-api-autodeploy-rollback
+base=http://127.0.0.1:8000
+
+exec 9>/run/lock/barcode-api-autodeploy.lock
+flock -n 9 || exit 0
+
+smoke_test() {
+    local url=$1 query content_type
+    curl -fsS --retry 5 --retry-all-errors --retry-delay 1 --max-time 3 \
+        "$url/health" | grep -Fxq '{"ok":true}' || return 1
+
+    for query in \
+        'type=auto&data=04670284600843' \
+        'type=auto&data=04519342778001&qr_on_invalid_checksum=true' \
+        'type=auto&data=04519342778001&qr_on_invalid_checksum=false'; do
+        content_type=$(curl -fsS --max-time 15 -o /dev/null -w '%{content_type}' \
+            "$url/barcode.png?$query") || return 1
+        [[ "$content_type" == image/png ]] || return 1
+    done
+}
+
+docker pull "$image"
+new_image=$(docker image inspect --format '{{.Id}}' "$image")
+old_image=$(docker container inspect --format '{{.Image}}' "$service")
+
+if [[ "$new_image" == "$old_image" ]]; then
+    smoke_test "$base"
+    echo "Current image passed smoke tests"
+    exit 0
+fi
+
+docker run -d --name "$candidate" -p 127.0.0.1::8000 "$new_image"
+trap 'docker rm -f "$candidate" >/dev/null' EXIT
+candidate_address=$(docker port "$candidate" 8000/tcp)
+if ! smoke_test "http://$candidate_address"; then
+    docker logs --tail 40 "$candidate"
+    echo "Candidate failed smoke tests" >&2
+    exit 1
+fi
+docker rm -f "$candidate" >/dev/null
+trap - EXIT
+
+if docker container inspect "$backup" >/dev/null 2>&1; then
+    docker rm "$backup" >/dev/null
+fi
+
+docker rename "$service" "$backup"
+restore_previous() {
+    local status=$?
+    if (( status != 0 )); then
+        echo "Deployment failed, restoring previous container" >&2
+        if docker container inspect "$service" >/dev/null 2>&1; then
+            docker logs --tail 40 "$service" >&2 || true
+            docker rm -f "$service" >/dev/null || return 1
+        fi
+        docker rename "$backup" "$service" && docker start "$service"
+    fi
+}
+trap restore_previous EXIT
+
+docker stop "$backup"
+docker run -d --name "$service" --restart unless-stopped -p 8000:8000 "$new_image"
+smoke_test "$base"
+trap - EXIT
+echo "Deployed $new_image"
